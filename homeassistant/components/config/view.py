@@ -1,6 +1,7 @@
 """Component to configure Home Assistant via an API."""
 
 import asyncio
+import copy
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 import os
@@ -123,7 +124,7 @@ class BaseEditConfigView[_DataT: (dict[str, dict[str, Any]], list[dict[str, Any]
     async def delete(self, request: web.Request, config_key: str) -> web.Response:
         """Remove an entry."""
         hass = request.app[KEY_HASS]
-        if not await self.async_delete_value(hass, config_key):
+        if await self.async_delete_value(hass, config_key) is None:
             return self.json_message("Resource not found", HTTPStatus.BAD_REQUEST)
 
         return self.json({"result": "ok"})
@@ -152,12 +153,17 @@ class BaseEditConfigView[_DataT: (dict[str, dict[str, Any]], list[dict[str, Any]
 
     async def async_write_value(
         self, hass: HomeAssistant, config_key: str, data: dict[str, Any]
-    ) -> None:
-        """Write validated config for a key and run the post write hook."""
+    ) -> dict[str, Any] | None:
+        """Write validated config for a key and run the post write hook.
+
+        Return the config that was stored for the key before, or None if there
+        was none.
+        """
         path = hass.config.path(self.path)
 
         async with self.mutation_lock:
             current = await self.read_config(hass)
+            previous = copy.deepcopy(self._get_value(hass, current, config_key))
             self._write_value(hass, current, config_key, data)
 
             await hass.async_add_executor_job(_write, path, current)
@@ -167,15 +173,22 @@ class BaseEditConfigView[_DataT: (dict[str, dict[str, Any]], list[dict[str, Any]
                 self.post_write_hook(ACTION_CREATE_UPDATE, config_key)
             )
 
-    async def async_delete_value(self, hass: HomeAssistant, config_key: str) -> bool:
-        """Delete the config for a key. Return False if there was none."""
+        return previous
+
+    async def async_delete_value(
+        self, hass: HomeAssistant, config_key: str
+    ) -> dict[str, Any] | None:
+        """Delete the config for a key.
+
+        Return the deleted config, or None if there was none.
+        """
         async with self.mutation_lock:
             current = await self.read_config(hass)
             value = self._get_value(hass, current, config_key)
             path = hass.config.path(self.path)
 
             if value is None:
-                return False
+                return None
 
             self._delete_value(hass, current, config_key)
             await hass.async_add_executor_job(_write, path, current)
@@ -183,7 +196,7 @@ class BaseEditConfigView[_DataT: (dict[str, dict[str, Any]], list[dict[str, Any]
         if self.post_write_hook is not None:
             hass.async_create_task(self.post_write_hook(ACTION_DELETE, config_key))
 
-        return True
+        return value
 
     async def read_config(self, hass: HomeAssistant) -> _DataT:
         """Read the config."""

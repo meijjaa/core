@@ -3,6 +3,8 @@
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 import heapq
+import os
+import shutil
 import uuid
 from typing import Any, override
 
@@ -11,6 +13,7 @@ import probatio
 from homeassistant import config_entries
 from homeassistant.components.llm import LLMTools
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config import AUTOMATION_CONFIG_PATH
 from homeassistant.const import CONF_ID
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -24,6 +27,7 @@ from homeassistant.helpers.llm import (
     ToolResult,
 )
 from homeassistant.loader import async_get_integration_descriptions
+from homeassistant.util import dt as dt_util
 from homeassistant.util.json import JsonObjectType, JsonValueType
 
 from .automation import DATA_AUTOMATION_VIEW
@@ -409,6 +413,36 @@ def _resolve_automation_id(hass: HomeAssistant, automation_id: str) -> str:
     return str(config_id)
 
 
+_BACKUP_DIR = "automation_backups"
+_BACKUP_KEEP = 30
+
+
+def _backup_automations_file(config_path: str, backup_dir: str) -> str | None:
+    """Copy automations.yaml to a timestamped file and keep the newest copies."""
+    if not os.path.isfile(config_path):
+        return None
+    os.makedirs(backup_dir, exist_ok=True)
+    name = f"automations-{dt_util.now():%Y%m%d-%H%M%S-%f}.yaml"
+    shutil.copy2(config_path, os.path.join(backup_dir, name))
+    backups = sorted(
+        f
+        for f in os.listdir(backup_dir)
+        if f.startswith("automations-") and f.endswith(".yaml")
+    )
+    for old in backups[:-_BACKUP_KEEP]:
+        os.remove(os.path.join(backup_dir, old))
+    return f"{_BACKUP_DIR}/{name}"
+
+
+async def _async_backup_automations(hass: HomeAssistant) -> str | None:
+    """Back up automations.yaml before it is changed."""
+    return await hass.async_add_executor_job(
+        _backup_automations_file,
+        hass.config.path(AUTOMATION_CONFIG_PATH),
+        hass.config.path(_BACKUP_DIR),
+    )
+
+
 class GetAutomationConfigTool(Tool):
     """LLM Tool to read the configuration of an automation."""
 
@@ -455,7 +489,10 @@ class SetAutomationConfigTool(Tool):
         "given. The configuration is validated first and nothing is stored when it "
         "is invalid. It replaces the whole automation, so start from "
         "config__get_automation_config when changing an existing one. The "
-        "automation is reloaded after it is stored. Returns the automation_id."
+        "automation is reloaded after it is stored. Returns the automation_id "
+        "and previous_config, the configuration it replaced (null for a new "
+        "automation), which can be stored again to undo the change. A copy of "
+        "automations.yaml from before the change is kept in automation_backups."
     )
     annotations = ToolAnnotations(
         read_only=False, destructive=True, idempotent=False, open_world=False
@@ -496,8 +533,17 @@ class SetAutomationConfigTool(Tool):
             await view.async_validate(hass, automation_id, args["config"])
         except (probatio.Invalid, HomeAssistantError) as err:
             raise HomeAssistantError(f"Invalid automation configuration: {err}") from err
-        await view.async_write_value(hass, automation_id, args["config"])
-        return ToolResult(data={"result": {"automation_id": automation_id}})
+        backup_file = await _async_backup_automations(hass)
+        previous = await view.async_write_value(hass, automation_id, args["config"])
+        return ToolResult(
+            data={
+                "result": {
+                    "automation_id": automation_id,
+                    "previous_config": previous,
+                    "backup_file": backup_file,
+                }
+            }
+        )
 
 
 class DeleteAutomationTool(Tool):
@@ -506,8 +552,9 @@ class DeleteAutomationTool(Tool):
     name = "config__delete_automation"
     title = "Delete automation"
     description = (
-        "Delete the automation with the given id from the configuration. This "
-        "cannot be undone."
+        "Delete the automation with the given id from the configuration. Returns "
+        "deleted_config, which config__set_automation_config can store again to "
+        "restore the automation."
     )
     annotations = ToolAnnotations(
         read_only=False, destructive=True, idempotent=True, open_world=False
@@ -530,9 +577,20 @@ class DeleteAutomationTool(Tool):
             hass, self.parameters(tool_input.tool_args)["automation_id"]
         )
         view = hass.data[DATA_AUTOMATION_VIEW]
-        if not await view.async_delete_value(hass, automation_id):
+        if await view.async_get_value(hass, automation_id) is None:
             raise HomeAssistantError(f"Automation '{automation_id}' not found.")
-        return ToolResult(data={"result": {"automation_id": automation_id}})
+        backup_file = await _async_backup_automations(hass)
+        if (deleted := await view.async_delete_value(hass, automation_id)) is None:
+            raise HomeAssistantError(f"Automation '{automation_id}' not found.")
+        return ToolResult(
+            data={
+                "result": {
+                    "automation_id": automation_id,
+                    "deleted_config": deleted,
+                    "backup_file": backup_file,
+                }
+            }
+        )
 
 
 @callback
