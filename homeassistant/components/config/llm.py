@@ -480,18 +480,19 @@ class GetAutomationConfigTool(Tool):
 
 
 class SetAutomationConfigTool(Tool):
-    """LLM Tool to create or replace an automation."""
+    """LLM Tool to create or update an automation."""
 
     name = "config__set_automation_config"
-    title = "Create or replace automation"
+    title = "Create or update automation"
     description = (
-        "Create an automation, or replace an existing one when automation_id is "
+        "Create an automation, or update an existing one when automation_id is "
         "given. The configuration is validated first and nothing is stored when it "
-        "is invalid. It replaces the whole automation, so start from "
-        "config__get_automation_config when changing an existing one. The "
-        "automation is reloaded after it is stored. Returns the automation_id "
-        "and previous_config, the configuration it replaced (null for a new "
-        "automation), which can be stored again to undo the change. A copy of "
+        "is invalid. Keys left out of config keep their stored value, so send the "
+        "full configuration from config__get_automation_config with the changes "
+        "applied, without its id. The automation is reloaded after it is stored. "
+        "Returns the automation_id "
+        "and previous_config, the stored configuration from before the change "
+        "(null for a new automation). A copy of "
         "automations.yaml from before the change is kept in automation_backups."
     )
     annotations = ToolAnnotations(
@@ -529,12 +530,20 @@ class SetAutomationConfigTool(Tool):
             automation_id = _resolve_automation_id(hass, args["automation_id"])
         else:
             automation_id = uuid.uuid4().hex
+        config = dict(args["config"])
+        if config.pop(CONF_ID, automation_id) != automation_id:
+            raise HomeAssistantError(
+                "The id in config does not match the automation; leave it out of "
+                "config and use automation_id instead."
+            )
         try:
-            await view.async_validate(hass, automation_id, args["config"])
+            await view.async_validate(hass, automation_id, config)
         except (probatio.Invalid, HomeAssistantError) as err:
-            raise HomeAssistantError(f"Invalid automation configuration: {err}") from err
+            raise HomeAssistantError(
+                f"Invalid automation configuration: {err}"
+            ) from err
         backup_file = await _async_backup_automations(hass)
-        previous = await view.async_write_value(hass, automation_id, args["config"])
+        previous = await view.async_write_value(hass, automation_id, config)
         return ToolResult(
             data={
                 "result": {
