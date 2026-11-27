@@ -13,6 +13,9 @@
     }
   },
   "services": {
+    "get_zone_schedule": {
+      "service": "mdi:calendar-clock"
+    },
     "refresh_system": {
       "service": "mdi:refresh"
     },
@@ -24,6 +27,9 @@
     },
     "set_zone_override": {
       "service": "mdi:motion-sensor"
+    },
+    "set_zone_schedule": {
+      "service": "mdi:calendar-edit"
     }
   }
 }
